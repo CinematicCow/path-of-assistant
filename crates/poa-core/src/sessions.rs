@@ -4,9 +4,10 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use rusqlite::{Connection, OptionalExtension, Row, params};
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 use serde::{Serialize, Serializer};
 use serde_json::{Map, Value};
 use uuid::Uuid;
@@ -21,6 +22,16 @@ const GENERAL_ENV_TITLE: &str = "General";
 const MAX_PASSIVE_NODES: usize = 30;
 const MAX_EQUIPPED_ITEMS: usize = 15;
 const MAX_ITEM_MODS: usize = 8;
+
+/// Largest session list returned, newest first.
+const MAX_LISTED_SESSIONS: usize = 500;
+/// Largest message list returned for one session; the newest messages are kept.
+const MAX_MESSAGES_PER_SESSION: usize = 2000;
+/// Wait for another writer to release the SQLite lock, in milliseconds.
+const BUSY_TIMEOUT_MILLIS: u64 = 5_000;
+/// Upper bound when reading a table's column list from PRAGMA table_info.
+const MAX_TABLE_COLUMNS: usize = 256;
+const EMPTY_JSON_ARRAY: &str = "[]";
 
 const SCHEMA_SQL: &str = "
 CREATE TABLE IF NOT EXISTS sessions (
@@ -81,8 +92,18 @@ VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
 
 const SELECT_MESSAGES_SQL: &str = "
 SELECT id, role, content, sources_json, comparisons_json, created_at
-FROM messages WHERE session_id = ?1 ORDER BY created_at ASC
+FROM (
+    SELECT id, role, content, sources_json, comparisons_json, created_at
+    FROM messages WHERE session_id = ?1 ORDER BY created_at DESC LIMIT ?2
+)
+ORDER BY created_at ASC
 ";
+
+const LIST_SESSIONS_SQL: &str = "
+SELECT * FROM sessions ORDER BY updated_at DESC LIMIT ?1
+";
+
+const SELECT_SESSION_SQL: &str = "SELECT * FROM sessions WHERE id = ?1 LIMIT 1";
 
 const LATEST_BUILD_SQL: &str = "
 SELECT loaded_build_json FROM sessions
@@ -144,8 +165,10 @@ impl From<serde_json::Error> for SessionError {
     }
 }
 
+/// SQLite session store. One connection guarded by a mutex, so the store is
+/// `Send + Sync` for shared use by the app.
 pub struct SessionStore {
-    connection: Connection,
+    connection: Mutex<Connection>,
     db_path: PathBuf,
 }
 
@@ -160,13 +183,17 @@ impl SessionStore {
             fs::create_dir_all(parent)?;
         }
         let connection = Connection::open(db_path)?;
+        // Foreign keys are per connection. The busy timeout waits for another
+        // process instead of failing at once with "database is locked".
         connection.execute_batch("PRAGMA foreign_keys = ON;")?;
+        connection.busy_timeout(Duration::from_millis(BUSY_TIMEOUT_MILLIS))?;
         init_schema(&connection)?;
         let store = Self {
-            connection,
+            connection: Mutex::new(connection),
             db_path: db_path.to_path_buf(),
         };
         debug_assert_eq!(store.db_path.as_path(), db_path);
+        debug_assert!(store.db_path.as_os_str().len() < 4096);
         Ok(store)
     }
 
@@ -175,14 +202,32 @@ impl SessionStore {
         self.db_path.as_path()
     }
 
+    fn lock_connection(&self) -> Result<MutexGuard<'_, Connection>, SessionError> {
+        // A poisoned mutex means another thread panicked mid-write, so the
+        // connection state is unknown.
+        match self.connection.lock() {
+            Ok(guard) => Ok(guard),
+            Err(_) => Err(SessionError::Invariant("connection mutex poisoned")),
+        }
+    }
+
     pub fn list_sessions(&self) -> Result<Vec<Session>, SessionError> {
-        let mut sessions = Vec::new();
-        let mut statement = self
-            .connection
-            .prepare("SELECT * FROM sessions ORDER BY updated_at DESC")?;
-        let mut rows = statement.query([])?;
-        while let Some(row) = rows.next()? {
-            let raw = SessionRow::read(row)?;
+        let raws = {
+            let connection = self.lock_connection()?;
+            let mut statement = connection.prepare(LIST_SESSIONS_SQL)?;
+            let mut rows = statement.query(params![MAX_LISTED_SESSIONS as i64])?;
+            let mut raws = Vec::new();
+            while raws.len() < MAX_LISTED_SESSIONS {
+                let Some(row) = rows.next()? else {
+                    break;
+                };
+                raws.push(SessionRow::read(row)?);
+            }
+            raws
+        };
+        debug_assert!(raws.len() <= MAX_LISTED_SESSIONS);
+        let mut sessions = Vec::with_capacity(raws.len());
+        for raw in raws {
             sessions.push(self.to_session(raw, SessionLoad::SUMMARY)?);
         }
         debug_assert!(sessions.iter().all(|session| session.messages.is_none()));
@@ -198,12 +243,14 @@ impl SessionStore {
         if env_key.is_empty() || env_key == GENERAL_ENV_KEY {
             return Ok(None);
         }
-        let raw = self
-            .connection
-            .query_row(LATEST_BUILD_SQL, params![env_key], |row| {
-                row.get::<_, String>(0)
-            })
-            .optional()?;
+        let raw = {
+            let connection = self.lock_connection()?;
+            connection
+                .query_row(LATEST_BUILD_SQL, params![env_key], |row| {
+                    row.get::<_, String>(0)
+                })
+                .optional()?
+        };
         let Some(raw) = raw else {
             return Ok(None);
         };
@@ -248,19 +295,22 @@ impl SessionStore {
         let env_key = non_empty_or(env_key, GENERAL_ENV_KEY);
         let env_title = non_empty_or(env_title, GENERAL_ENV_TITLE);
 
-        self.connection.execute(
-            INSERT_SESSION_SQL,
-            params![
-                session_id,
-                stored_title,
-                env_key,
-                env_title,
-                build_json,
-                memory_json,
-                now,
-                now
-            ],
-        )?;
+        {
+            let connection = self.lock_connection()?;
+            connection.execute(
+                INSERT_SESSION_SQL,
+                params![
+                    session_id,
+                    stored_title,
+                    env_key,
+                    env_title,
+                    build_json,
+                    memory_json,
+                    now,
+                    now
+                ],
+            )?;
+        }
         let created = self
             .get_session(&session_id, SessionLoad::DETAIL)?
             .ok_or(SessionError::Invariant("created session must be readable"))?;
@@ -276,16 +326,13 @@ impl SessionStore {
     ) -> Result<Option<Session>, SessionError> {
         validate_id(session_id)?;
         let raw = {
-            let mut statement = self
-                .connection
-                .prepare("SELECT * FROM sessions WHERE id = ?1")?;
-            let mut rows = statement.query(params![session_id])?;
-            match rows.next()? {
-                Some(row) => SessionRow::read(row)?,
-                None => return Ok(None),
-            }
+            let connection = self.lock_connection()?;
+            read_session_row(&connection, session_id)?
         };
-        Ok(Some(self.to_session(raw, load)?))
+        match raw {
+            Some(raw) => Ok(Some(self.to_session(raw, load)?)),
+            None => Ok(None),
+        }
     }
 
     pub fn update_session(
@@ -294,50 +341,39 @@ impl SessionStore {
         update: SessionUpdate,
     ) -> Result<Option<Session>, SessionError> {
         validate_id(session_id)?;
-        let Some(existing) = self.get_session(session_id, SessionLoad::BUILD)? else {
-            return Ok(None);
-        };
-        let new_title = match update.title {
-            Some(title) if !title.trim().is_empty() => title.trim().to_string(),
-            _ => existing.title,
-        };
-        let new_memory = match update.character_memory {
-            Some(memory) => merge_memory(Some(&memory)),
-            None => existing.character_memory,
-        };
-        let new_env_key = update.env_key.unwrap_or(existing.env_key);
-        let new_env_title = update.env_title.unwrap_or(existing.env_title);
-        let build = update
-            .loaded_build
-            .as_ref()
-            .or(existing.loaded_build.as_value());
-        let build_json = encode_build(build)?;
-        let memory_json = serde_json::to_string(&new_memory)?;
         let now = now_seconds()?;
-
-        let affected = self.connection.execute(
-            UPDATE_SESSION_SQL,
-            params![
-                new_title,
-                new_env_key,
-                new_env_title,
-                build_json,
-                memory_json,
-                now,
-                session_id
-            ],
-        )?;
-        debug_assert!(affected <= 1);
+        {
+            let mut connection = self.lock_connection()?;
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let Some(existing) = read_session_row(&transaction, session_id)? else {
+                return Ok(None);
+            };
+            let columns = session_columns(&existing, update, now)?;
+            write_session_columns(&transaction, session_id, &columns)?;
+            transaction.commit()?;
+        }
         self.get_session(session_id, SessionLoad::DETAIL)
     }
 
     pub fn delete_session(&self, session_id: &str) -> Result<bool, SessionError> {
         validate_id(session_id)?;
-        let affected = self
-            .connection
-            .execute("DELETE FROM sessions WHERE id = ?1", params![session_id])?;
+        let mut connection = self.lock_connection()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // Old messages tables can lack the foreign key cascade, so delete the
+        // child rows explicitly in the same transaction.
+        transaction.execute(
+            "DELETE FROM messages WHERE session_id = ?1",
+            params![session_id],
+        )?;
+        let affected =
+            transaction.execute("DELETE FROM sessions WHERE id = ?1", params![session_id])?;
         debug_assert!(affected <= 1);
-        Ok(affected > 0)
+        if affected > 1 {
+            return Err(SessionError::Invariant("session id must be unique"));
+        }
+        transaction.commit()?;
+        Ok(affected == 1)
     }
 
     pub fn set_agy_state(
@@ -347,11 +383,15 @@ impl SessionStore {
         context_hash: &str,
     ) -> Result<(), SessionError> {
         validate_id(session_id)?;
-        let affected = self.connection.execute(
+        let connection = self.lock_connection()?;
+        let affected = connection.execute(
             "UPDATE sessions SET agy_conversation_id = ?1, agy_context_hash = ?2 WHERE id = ?3",
             params![conversation_id, context_hash, session_id],
         )?;
         debug_assert!(affected <= 1);
+        if affected != 1 {
+            return Err(SessionError::Invariant("agy state session must exist"));
+        }
         Ok(())
     }
 
@@ -361,12 +401,16 @@ impl SessionStore {
 
     pub fn get_messages(&self, session_id: &str) -> Result<Vec<Message>, SessionError> {
         validate_id(session_id)?;
-        let mut statement = self.connection.prepare(SELECT_MESSAGES_SQL)?;
-        let mut rows = statement.query(params![session_id])?;
+        let connection = self.lock_connection()?;
+        let mut statement = connection.prepare(SELECT_MESSAGES_SQL)?;
+        let mut rows = statement.query(params![session_id, MAX_MESSAGES_PER_SESSION as i64])?;
         let mut messages = Vec::new();
-        while let Some(row) = rows.next()? {
-            let sources_json: String = row.get(3)?;
-            let comparisons_json: String = row.get(4)?;
+        while messages.len() < MAX_MESSAGES_PER_SESSION {
+            let Some(row) = rows.next()? else {
+                break;
+            };
+            let sources_json = column_text_or(row, "sources_json", EMPTY_JSON_ARRAY)?;
+            let comparisons_json = column_text_or(row, "comparisons_json", EMPTY_JSON_ARRAY)?;
             messages.push(Message {
                 id: row.get(0)?,
                 role: row.get(1)?,
@@ -376,6 +420,7 @@ impl SessionStore {
                 created_at: row.get(5)?,
             });
         }
+        debug_assert!(messages.len() <= MAX_MESSAGES_PER_SESSION);
         Ok(messages)
     }
 
@@ -396,25 +441,34 @@ impl SessionStore {
         let sources_value = Value::Array(sources.to_vec());
         let comparisons_value = Value::Array(comparisons.to_vec());
 
-        let transaction = self.connection.unchecked_transaction()?;
-        transaction.execute(
-            INSERT_MESSAGE_SQL,
-            params![
-                message_id,
-                session_id,
-                role,
-                content,
-                sources_json,
-                comparisons_json,
-                now
-            ],
-        )?;
-        let affected = transaction.execute(
-            "UPDATE sessions SET updated_at = ?1 WHERE id = ?2",
-            params![now, session_id],
-        )?;
-        debug_assert_eq!(affected, 1);
-        transaction.commit()?;
+        {
+            let mut connection = self.lock_connection()?;
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            transaction.execute(
+                INSERT_MESSAGE_SQL,
+                params![
+                    message_id,
+                    session_id,
+                    role,
+                    content,
+                    sources_json,
+                    comparisons_json,
+                    now
+                ],
+            )?;
+            let affected = transaction.execute(
+                "UPDATE sessions SET updated_at = ?1 WHERE id = ?2",
+                params![now, session_id],
+            )?;
+            // A message row for a missing session would be orphaned and invisible.
+            if affected != 1 {
+                return Err(SessionError::Invariant(
+                    "appended message session must exist",
+                ));
+            }
+            transaction.commit()?;
+        }
 
         Ok(Message {
             id: message_id,
@@ -432,36 +486,48 @@ impl SessionStore {
         auto: AutoMemory,
     ) -> Result<Option<Session>, SessionError> {
         validate_id(session_id)?;
-        let Some(session) = self.get_session(session_id, SessionLoad::SUMMARY)? else {
-            return Ok(None);
+        let now = now_seconds()?;
+        let changed = {
+            let mut connection = self.lock_connection()?;
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let Some(existing) = read_session_row(&transaction, session_id)? else {
+                return Ok(None);
+            };
+            let Value::Object(mut memory) = merge_character_memory(&existing.character_memory)
+            else {
+                return Err(SessionError::Invariant("session memory must be an object"));
+            };
+            let mut changed = false;
+            changed |= merge_memory_scalars(&mut memory, &auto);
+            if let Some(nodes) = &auto.passive_nodes {
+                changed |= merge_passive_nodes(&mut memory, nodes);
+            }
+            if let Some(items) = &auto.parsed_items {
+                changed |= merge_equipped_items(&mut memory, items);
+            }
+            let new_title = auto_title(
+                &existing.title,
+                auto.user_text_for_title.as_deref(),
+                &mut changed,
+            );
+            if changed {
+                let update = SessionUpdate {
+                    title: new_title,
+                    character_memory: Some(Value::Object(memory)),
+                    ..SessionUpdate::default()
+                };
+                let columns = session_columns(&existing, update, now)?;
+                write_session_columns(&transaction, session_id, &columns)?;
+            }
+            transaction.commit()?;
+            changed
         };
-        let Value::Object(mut memory) = session.character_memory.clone() else {
-            return Err(SessionError::Invariant("session memory must be an object"));
-        };
-        let mut changed = false;
-        changed |= merge_memory_scalars(&mut memory, &auto);
-        if let Some(nodes) = &auto.passive_nodes {
-            changed |= merge_passive_nodes(&mut memory, nodes);
+        if changed {
+            self.get_session(session_id, SessionLoad::DETAIL)
+        } else {
+            self.get_session(session_id, SessionLoad::SUMMARY)
         }
-        if let Some(items) = &auto.parsed_items {
-            changed |= merge_equipped_items(&mut memory, items);
-        }
-        let new_title = auto_title(
-            &session.title,
-            auto.user_text_for_title.as_deref(),
-            &mut changed,
-        );
-        if !changed {
-            return Ok(Some(session));
-        }
-        self.update_session(
-            session_id,
-            SessionUpdate {
-                title: new_title,
-                character_memory: Some(Value::Object(memory)),
-                ..SessionUpdate::default()
-            },
-        )
     }
 
     fn to_session(&self, row: SessionRow, load: SessionLoad) -> Result<Session, SessionError> {
@@ -614,13 +680,6 @@ impl LoadedBuild {
     fn is_absent(&self) -> bool {
         matches!(self, Self::Absent)
     }
-
-    fn as_value(&self) -> Option<&Value> {
-        match self {
-            Self::Present(value) => Some(value),
-            Self::Absent | Self::Missing => None,
-        }
-    }
 }
 
 impl Serialize for LoadedBuild {
@@ -656,7 +715,7 @@ impl SessionRow {
             env_key: column_text(row, "env_key")?,
             env_title: column_text(row, "env_title")?,
             loaded_build_json: column_text(row, "loaded_build_json")?,
-            character_memory: row.get("character_memory")?,
+            character_memory: column_text(row, "character_memory")?,
             agy_conversation_id: column_text(row, "agy_conversation_id")?,
             agy_context_hash: column_text(row, "agy_context_hash")?,
             created_at: row.get("created_at")?,
@@ -666,10 +725,99 @@ impl SessionRow {
     }
 }
 
+fn read_session_row(
+    connection: &Connection,
+    session_id: &str,
+) -> Result<Option<SessionRow>, SessionError> {
+    debug_assert!(!session_id.is_empty());
+    let mut statement = connection.prepare(SELECT_SESSION_SQL)?;
+    let mut rows = statement.query(params![session_id])?;
+    let raw = match rows.next()? {
+        Some(row) => Some(SessionRow::read(row)?),
+        None => None,
+    };
+    // The primary key allows at most one row.
+    debug_assert!(rows.next()?.is_none());
+    Ok(raw)
+}
+
+struct SessionColumns {
+    title: String,
+    env_key: String,
+    env_title: String,
+    loaded_build_json: String,
+    character_memory: String,
+    updated_at: f64,
+}
+
+fn session_columns(
+    existing: &SessionRow,
+    update: SessionUpdate,
+    now: f64,
+) -> Result<SessionColumns, SessionError> {
+    debug_assert!(now >= 0.0);
+    let title = match update.title {
+        Some(title) if !title.trim().is_empty() => title.trim().to_string(),
+        _ => existing.title.clone(),
+    };
+    let character_memory = match update.character_memory {
+        Some(memory) => serde_json::to_string(&merge_memory(Some(&memory)))?,
+        // Keep the raw text: normalizing malformed legacy JSON would destroy it.
+        None => existing.character_memory.clone(),
+    };
+    let loaded_build_json = match update.loaded_build {
+        Some(build) => encode_build(Some(&build))?,
+        None => existing.loaded_build_json.clone(),
+    };
+    let columns = SessionColumns {
+        title,
+        env_key: update.env_key.unwrap_or_else(|| existing.env_key.clone()),
+        env_title: update
+            .env_title
+            .unwrap_or_else(|| existing.env_title.clone()),
+        loaded_build_json,
+        character_memory,
+        updated_at: now,
+    };
+    debug_assert!(!columns.title.is_empty());
+    debug_assert!(columns.updated_at >= 0.0);
+    Ok(columns)
+}
+
+fn write_session_columns(
+    connection: &Connection,
+    session_id: &str,
+    columns: &SessionColumns,
+) -> Result<(), SessionError> {
+    debug_assert!(!session_id.is_empty());
+    debug_assert!(!columns.title.is_empty());
+    let affected = connection.execute(
+        UPDATE_SESSION_SQL,
+        params![
+            columns.title,
+            columns.env_key,
+            columns.env_title,
+            columns.loaded_build_json,
+            columns.character_memory,
+            columns.updated_at,
+            session_id
+        ],
+    )?;
+    debug_assert!(affected <= 1);
+    if affected != 1 {
+        return Err(SessionError::Invariant("updated session row must exist"));
+    }
+    Ok(())
+}
+
 fn init_schema(connection: &Connection) -> Result<(), SessionError> {
-    connection.execute_batch(SCHEMA_SQL)?;
-    migrate_columns(connection, "sessions", &SESSION_MIGRATION_COLUMNS)?;
-    migrate_columns(connection, "messages", &MESSAGE_MIGRATION_COLUMNS)?;
+    // One immediate transaction: a crash leaves either the old schema or the
+    // fully migrated one, and concurrent openers serialize instead of racing.
+    let transaction = Transaction::new_unchecked(connection, TransactionBehavior::Immediate)?;
+    transaction.execute_batch(SCHEMA_SQL)?;
+    migrate_columns(&transaction, "sessions", &SESSION_MIGRATION_COLUMNS)?;
+    migrate_columns(&transaction, "messages", &MESSAGE_MIGRATION_COLUMNS)?;
+    transaction.commit()?;
     Ok(())
 }
 
@@ -679,15 +827,31 @@ fn migrate_columns(
     columns: &[(&str, &str)],
 ) -> Result<(), SessionError> {
     debug_assert!(!table.is_empty());
+    debug_assert!(!columns.is_empty());
     let existing = table_columns(connection, table)?;
     for (name, definition) in columns {
-        if !existing.contains(*name) {
-            // Table and column names are module constants, never user input.
-            let statement = format!("ALTER TABLE {table} ADD COLUMN {name} {definition}");
-            connection.execute_batch(&statement)?;
+        if existing.contains(*name) {
+            continue;
+        }
+        // Table and column names are module constants, never user input.
+        let statement = format!("ALTER TABLE {table} ADD COLUMN {name} {definition}");
+        match connection.execute_batch(&statement) {
+            Ok(()) => {}
+            // A concurrent opener can add the column between the check and ALTER.
+            Err(error) if is_duplicate_column(&error) => {}
+            Err(error) => return Err(SessionError::Sqlite(error)),
         }
     }
     Ok(())
+}
+
+fn is_duplicate_column(error: &rusqlite::Error) -> bool {
+    match error {
+        rusqlite::Error::SqliteFailure(_, Some(message)) => {
+            message.contains("duplicate column name")
+        }
+        _ => false,
+    }
 }
 
 fn table_columns(connection: &Connection, table: &str) -> Result<HashSet<String>, SessionError> {
@@ -696,18 +860,30 @@ fn table_columns(connection: &Connection, table: &str) -> Result<HashSet<String>
     let mut statement = connection.prepare(&pragma)?;
     let mut rows = statement.query([])?;
     let mut columns = HashSet::new();
-    while let Some(row) = rows.next()? {
+    while columns.len() < MAX_TABLE_COLUMNS {
+        let Some(row) = rows.next()? else {
+            break;
+        };
         columns.insert(row.get::<_, String>(1)?);
     }
+    debug_assert!(columns.len() <= MAX_TABLE_COLUMNS);
     Ok(columns)
 }
 
 fn column_text(row: &Row<'_>, name: &str) -> Result<String, SessionError> {
+    column_text_or(row, name, "")
+}
+
+/// Reads a text column; missing, NULL and non-text values use `fallback`.
+fn column_text_or(row: &Row<'_>, name: &str, fallback: &str) -> Result<String, SessionError> {
+    debug_assert!(!name.is_empty());
     match row.get::<_, Option<String>>(name) {
         Ok(Some(text)) => Ok(text),
-        Ok(None) => Ok(String::new()),
-        // Old rows can predate a column; the Python store treats it as empty.
-        Err(rusqlite::Error::InvalidColumnName(_)) => Ok(String::new()),
+        Ok(None) => Ok(fallback.to_string()),
+        // Old rows can predate a column; the Python store treats it as the fallback.
+        Err(rusqlite::Error::InvalidColumnName(_)) => Ok(fallback.to_string()),
+        // A corrupted row can hold a non-text value; Python falls back too.
+        Err(rusqlite::Error::InvalidColumnType(..)) => Ok(fallback.to_string()),
         Err(error) => Err(SessionError::Sqlite(error)),
     }
 }
@@ -1025,8 +1201,8 @@ mod tests {
     }
 
     fn insert_raw_session(store: &SessionStore, id: &str, memory: &str, build: &str) {
-        store
-            .connection
+        let connection = store.connection.lock().expect("connection lock");
+        connection
             .execute(
                 "INSERT INTO sessions
                    (id, title, env_key, env_title, loaded_build_json, character_memory,
@@ -1045,8 +1221,8 @@ mod tests {
         comparisons: &str,
         created_at: f64,
     ) {
-        store
-            .connection
+        let connection = store.connection.lock().expect("connection lock");
+        connection
             .execute(
                 "INSERT INTO messages
                    (id, session_id, role, content, sources_json, comparisons_json, created_at)
@@ -1203,9 +1379,20 @@ mod tests {
                 .expect("legacy schema");
         }
         let store = SessionStore::new(&db.path).expect("migrate");
-        let columns = table_columns(&store.connection, "sessions").expect("columns");
-        assert!(columns.contains("env_key"));
-        assert!(columns.contains("loaded_build_json"));
+        let columns = {
+            let connection = store.connection.lock().expect("connection lock");
+            table_columns(&connection, "sessions").expect("columns")
+        };
+        let added = [
+            "env_key",
+            "env_title",
+            "loaded_build_json",
+            "agy_conversation_id",
+            "agy_context_hash",
+        ];
+        for column in added {
+            assert!(columns.contains(column), "missing {column}");
+        }
 
         let session = store
             .get_session("legacy-1", SessionLoad::DETAIL)
@@ -1251,7 +1438,10 @@ mod tests {
                 .expect("legacy schema");
         }
         let store = SessionStore::new(&db.path).expect("migrate");
-        let columns = table_columns(&store.connection, "messages").expect("columns");
+        let columns = {
+            let connection = store.connection.lock().expect("connection lock");
+            table_columns(&connection, "messages").expect("columns")
+        };
         assert!(columns.contains("comparisons_json"));
         let messages = store.get_messages("s1").expect("messages");
         assert_eq!(messages.len(), 1);
@@ -1637,20 +1827,21 @@ mod tests {
         store
             .append_message(&first.id, "user", "hello", &[], &[])
             .expect("append");
-        store
-            .connection
-            .execute(
-                "UPDATE sessions SET updated_at = 2.0 WHERE id = ?1",
-                params![first.id],
-            )
-            .expect("stamp first");
-        store
-            .connection
-            .execute(
-                "UPDATE sessions SET updated_at = 1.0 WHERE id = ?1",
-                params![second.id],
-            )
-            .expect("stamp second");
+        {
+            let connection = store.lock_connection().expect("connection lock");
+            connection
+                .execute(
+                    "UPDATE sessions SET updated_at = 2.0 WHERE id = ?1",
+                    params![first.id],
+                )
+                .expect("stamp first");
+            connection
+                .execute(
+                    "UPDATE sessions SET updated_at = 1.0 WHERE id = ?1",
+                    params![second.id],
+                )
+                .expect("stamp second");
+        }
 
         let sessions = store.list_sessions().expect("list");
         assert_eq!(sessions.len(), 2);
@@ -1785,9 +1976,8 @@ mod tests {
             .expect("session exists");
         assert_eq!(cleared.agy_conversation_id, "");
         assert_eq!(cleared.agy_context_hash, "");
-        store
-            .set_agy_state("missing", "c", "h")
-            .expect("missing row is a no-op");
+        let missing = store.set_agy_state("missing", "c", "h");
+        assert!(matches!(missing, Err(SessionError::Invariant(_))));
     }
 
     #[test]
@@ -1821,5 +2011,294 @@ mod tests {
         };
         let titled = store.create_session(draft).expect("create");
         assert_eq!(titled.title, "Custom");
+    }
+
+    #[test]
+    fn null_and_non_text_message_json_falls_back() {
+        let db = TestDb::new("message-null");
+        {
+            let connection = Connection::open(&db.path).expect("open legacy");
+            connection
+                .execute_batch(
+                    "CREATE TABLE sessions (
+                        id TEXT PRIMARY KEY,
+                        title TEXT NOT NULL,
+                        character_memory TEXT NOT NULL,
+                        created_at REAL NOT NULL,
+                        updated_at REAL NOT NULL
+                    );
+                    CREATE TABLE messages (
+                        id TEXT PRIMARY KEY,
+                        session_id TEXT NOT NULL,
+                        role TEXT NOT NULL,
+                        content TEXT NOT NULL,
+                        sources_json TEXT,
+                        comparisons_json TEXT,
+                        created_at REAL NOT NULL
+                    );
+                    INSERT INTO sessions VALUES ('s1', 'Old', '{}', 1.0, 2.0);
+                    INSERT INTO messages VALUES ('m1', 's1', 'user', 'hi', NULL, X'2A', 1.0);",
+                )
+                .expect("legacy schema");
+        }
+        let store = SessionStore::new(&db.path).expect("migrate");
+        let messages = store.get_messages("s1").expect("messages");
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].sources, json!([]));
+        assert_eq!(messages[0].comparisons, json!([]));
+    }
+
+    #[test]
+    fn null_or_missing_character_memory_uses_default() {
+        let null_db = TestDb::new("memory-null");
+        {
+            let connection = Connection::open(&null_db.path).expect("open legacy");
+            connection
+                .execute_batch(
+                    "CREATE TABLE sessions (
+                        id TEXT PRIMARY KEY,
+                        title TEXT NOT NULL,
+                        character_memory TEXT,
+                        created_at REAL NOT NULL,
+                        updated_at REAL NOT NULL
+                    );
+                    INSERT INTO sessions VALUES ('null', 'Old', NULL, 1.0, 2.0);",
+                )
+                .expect("legacy schema");
+        }
+        let store = SessionStore::new(&null_db.path).expect("migrate");
+        let session = store
+            .get_session("null", SessionLoad::SUMMARY)
+            .expect("get")
+            .expect("session exists");
+        assert_eq!(session.character_memory, default_character_memory());
+
+        let missing_db = TestDb::new("memory-missing");
+        {
+            let connection = Connection::open(&missing_db.path).expect("open legacy");
+            connection
+                .execute_batch(
+                    "CREATE TABLE sessions (
+                        id TEXT PRIMARY KEY,
+                        title TEXT NOT NULL,
+                        created_at REAL NOT NULL,
+                        updated_at REAL NOT NULL
+                    );
+                    INSERT INTO sessions VALUES ('missing', 'Old', 1.0, 2.0);",
+                )
+                .expect("legacy schema");
+        }
+        let store = SessionStore::new(&missing_db.path).expect("migrate");
+        let session = store
+            .get_session("missing", SessionLoad::SUMMARY)
+            .expect("get")
+            .expect("session exists");
+        assert_eq!(session.character_memory, default_character_memory());
+    }
+
+    #[test]
+    fn busy_timeout_is_five_seconds() {
+        let (_db, store) = open_store("busy-timeout");
+        let timeout = {
+            let connection = store.lock_connection().expect("connection lock");
+            connection
+                .query_row("PRAGMA busy_timeout", [], |row| row.get::<_, i64>(0))
+                .expect("busy timeout")
+        };
+        assert_eq!(timeout, 5_000);
+    }
+
+    #[test]
+    fn list_sessions_is_capped_at_max() {
+        let (_db, store) = open_store("list-cap");
+        {
+            let connection = store.lock_connection().expect("connection lock");
+            for index in 0..=MAX_LISTED_SESSIONS {
+                connection
+                    .execute(
+                        "INSERT INTO sessions
+                           (id, title, env_key, env_title, loaded_build_json,
+                            character_memory, agy_conversation_id, agy_context_hash,
+                            created_at, updated_at)
+                         VALUES (?1, 'T', 'general', 'General', '', '{}', '', '', ?2, ?2)",
+                        params![format!("s{index}"), index as f64],
+                    )
+                    .expect("insert session");
+            }
+        }
+        assert_eq!(MAX_LISTED_SESSIONS, 500);
+        let sessions = store.list_sessions().expect("list");
+        assert_eq!(sessions.len(), MAX_LISTED_SESSIONS);
+        assert_eq!(sessions[0].id, format!("s{MAX_LISTED_SESSIONS}"));
+    }
+
+    #[test]
+    fn messages_are_capped_at_max_keeping_newest() {
+        let (_db, store) = open_store("message-cap");
+        let session = store
+            .create_session(SessionDraft::default())
+            .expect("create");
+        {
+            let connection = store.lock_connection().expect("connection lock");
+            let mut statement = connection
+                .prepare(
+                    "INSERT INTO messages
+                       (id, session_id, role, content, sources_json, comparisons_json,
+                        created_at)
+                     VALUES (?1, ?2, 'user', 'hello', '[]', '[]', ?3)",
+                )
+                .expect("prepare");
+            for index in 0..=MAX_MESSAGES_PER_SESSION {
+                statement
+                    .execute(params![format!("m{index}"), session.id, index as f64])
+                    .expect("insert message");
+            }
+        }
+        assert_eq!(MAX_MESSAGES_PER_SESSION, 2_000);
+        let messages = store.get_messages(&session.id).expect("messages");
+        assert_eq!(messages.len(), MAX_MESSAGES_PER_SESSION);
+        assert_eq!(messages[0].created_at, 1.0);
+        assert_eq!(
+            messages[MAX_MESSAGES_PER_SESSION - 1].created_at,
+            MAX_MESSAGES_PER_SESSION as f64
+        );
+    }
+
+    #[test]
+    fn reopening_a_migrated_database_is_idempotent() {
+        let db = TestDb::new("reopen");
+        {
+            let store = SessionStore::new(&db.path).expect("first open");
+            store
+                .create_session(SessionDraft::default())
+                .expect("create");
+        }
+        let store = SessionStore::new(&db.path).expect("second open");
+        assert_eq!(store.list_sessions().expect("list").len(), 1);
+    }
+
+    #[test]
+    fn duplicate_column_errors_are_tolerated() {
+        let duplicate = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(1),
+            Some("duplicate column name: env_key".to_string()),
+        );
+        assert!(is_duplicate_column(&duplicate));
+        let other = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(1),
+            Some("no such table: sessions".to_string()),
+        );
+        assert!(!is_duplicate_column(&other));
+        assert!(!is_duplicate_column(&rusqlite::Error::InvalidQuery));
+    }
+
+    #[test]
+    fn title_only_update_keeps_malformed_stored_json() {
+        let (_db, store) = open_store("title-preserve");
+        insert_raw_session(&store, "keep-raw", "not json", "{broken");
+        let update = SessionUpdate {
+            title: Some("Renamed".to_string()),
+            ..SessionUpdate::default()
+        };
+        let updated = store
+            .update_session("keep-raw", update)
+            .expect("update")
+            .expect("session exists");
+        assert_eq!(updated.title, "Renamed");
+        assert!(updated.has_build);
+        assert_eq!(updated.loaded_build, LoadedBuild::Missing);
+        assert_eq!(updated.character_memory, default_character_memory());
+
+        let connection = store.lock_connection().expect("connection lock");
+        let (memory, build): (String, String) = connection
+            .query_row(
+                "SELECT character_memory, loaded_build_json
+                 FROM sessions WHERE id = 'keep-raw'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("raw row");
+        assert_eq!(memory, "not json");
+        assert_eq!(build, "{broken");
+    }
+
+    #[test]
+    fn deleting_a_legacy_session_without_a_foreign_key_removes_messages() {
+        let db = TestDb::new("legacy-delete");
+        {
+            let connection = Connection::open(&db.path).expect("open legacy");
+            connection
+                .execute_batch(
+                    "CREATE TABLE sessions (
+                        id TEXT PRIMARY KEY,
+                        title TEXT NOT NULL,
+                        character_memory TEXT NOT NULL,
+                        created_at REAL NOT NULL,
+                        updated_at REAL NOT NULL
+                    );
+                    CREATE TABLE messages (
+                        id TEXT PRIMARY KEY,
+                        session_id TEXT NOT NULL,
+                        role TEXT NOT NULL,
+                        content TEXT NOT NULL,
+                        sources_json TEXT NOT NULL DEFAULT '[]',
+                        created_at REAL NOT NULL
+                    );
+                    INSERT INTO sessions VALUES ('s1', 'Old', '{}', 1.0, 2.0);
+                    INSERT INTO messages (id, session_id, role, content, created_at)
+                    VALUES ('m1', 's1', 'user', 'hello', 1.0);",
+                )
+                .expect("legacy schema");
+        }
+        let store = SessionStore::new(&db.path).expect("migrate");
+        assert!(store.delete_session("s1").expect("delete"));
+        let remaining: i64 = {
+            let connection = store.lock_connection().expect("connection lock");
+            connection
+                .query_row(
+                    "SELECT COUNT(*) FROM messages WHERE session_id = 's1'",
+                    [],
+                    |row| row.get(0),
+                )
+                .expect("count")
+        };
+        assert_eq!(remaining, 0);
+    }
+
+    #[test]
+    fn appending_to_a_missing_session_on_a_legacy_table_returns_invariant() {
+        let db = TestDb::new("legacy-append");
+        {
+            let connection = Connection::open(&db.path).expect("open legacy");
+            connection
+                .execute_batch(
+                    "CREATE TABLE sessions (
+                        id TEXT PRIMARY KEY,
+                        title TEXT NOT NULL,
+                        character_memory TEXT NOT NULL,
+                        created_at REAL NOT NULL,
+                        updated_at REAL NOT NULL
+                    );
+                    CREATE TABLE messages (
+                        id TEXT PRIMARY KEY,
+                        session_id TEXT NOT NULL,
+                        role TEXT NOT NULL,
+                        content TEXT NOT NULL,
+                        sources_json TEXT NOT NULL DEFAULT '[]',
+                        created_at REAL NOT NULL
+                    );",
+                )
+                .expect("legacy schema");
+        }
+        let store = SessionStore::new(&db.path).expect("migrate");
+        let result = store.append_message("missing", "user", "hello", &[], &[]);
+        assert!(matches!(result, Err(SessionError::Invariant(_))));
+        assert!(store.get_messages("missing").expect("messages").is_empty());
+    }
+
+    #[test]
+    fn session_store_is_send_and_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<SessionStore>();
     }
 }
