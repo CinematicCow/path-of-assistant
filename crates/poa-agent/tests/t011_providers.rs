@@ -26,6 +26,7 @@ fn command(
         image_paths: images,
         opencode_permission_set: false,
     })
+    .expect("default binary path is not empty")
 }
 
 fn tokens(events: &[StreamEvent]) -> String {
@@ -440,7 +441,8 @@ fn opencode_command_and_permission_env_are_exact() {
         conversation_id: None,
         image_paths: &[],
         opencode_permission_set: true,
-    });
+    })
+    .expect("bin path is set");
     assert!(spec.env.is_empty());
 }
 
@@ -471,6 +473,48 @@ fn images_are_only_passed_to_codex_and_opencode() {
 }
 
 #[test]
+fn empty_bin_path_builds_no_command() {
+    let input = TurnCommandInput {
+        provider: CliProvider::Agy,
+        bin_path: "",
+        model: "gemini-4-neon-high",
+        conversation_id: Some("conv-1"),
+        image_paths: &[],
+        opencode_permission_set: false,
+    };
+    assert_eq!(build_turn_command(&input), None);
+}
+
+#[test]
+fn dash_leading_values_are_dropped_with_their_flag() {
+    let spec = command(CliProvider::Agy, "-model", Some("-conv"), &[]);
+    assert!(!spec.args.iter().any(|arg| arg == "--model"));
+    assert!(!spec.args.iter().any(|arg| arg == "-model"));
+    assert!(!spec.args.iter().any(|arg| arg == "--conversation"));
+    assert!(!spec.args.iter().any(|arg| arg == "-conv"));
+
+    let spec = command(CliProvider::Claude, "", Some("-"), &[]);
+    assert!(!spec.args.iter().any(|arg| arg == "--resume"));
+    assert!(!spec.args.iter().any(|arg| arg == "-"));
+
+    let images = strings(&["-shot.png", "ok.png"]);
+    for provider in [CliProvider::Codex, CliProvider::OpenCode] {
+        let spec = command(provider, "", None, &images);
+        let flag = if provider == CliProvider::Codex {
+            "-i"
+        } else {
+            "-f"
+        };
+        assert_eq!(spec.args.iter().filter(|arg| *arg == flag).count(), 1);
+        assert!(spec.args.iter().any(|arg| arg == "ok.png"), "{provider}");
+        assert!(
+            !spec.args.iter().any(|arg| arg == "-shot.png"),
+            "{provider}"
+        );
+    }
+}
+
+#[test]
 fn stdin_payload_is_ndjson_only_for_agy() {
     assert_eq!(
         stdin_payload(CliProvider::Agy, "hi \"there\"\n"),
@@ -489,13 +533,23 @@ fn agy_parses_init_steps_and_result() {
         &mut out,
     );
     parser.push_line(
-        &json!({"event": "step_update", "step_update": {"step_type": "agent_response", "text_delta": "Hi "}})
-            .to_string(),
+        &json!({
+            "event": "step_update",
+            "step_update": {"step_type": "agent_response", "text_delta": "Hi "}
+        })
+        .to_string(),
         &mut out,
     );
     parser.push_line(
-        &json!({"event": "step_update", "step_update": {"step_type": "tool", "state": "ACTIVE",
-            "tool_name": "run_command", "tool_info": {"parameters": {"CommandLine": "poa-tool tree-path"}}}})
+        &json!({
+            "event": "step_update",
+            "step_update": {
+                "step_type": "tool",
+                "state": "ACTIVE",
+                "tool_name": "run_command",
+                "tool_info": {"parameters": {"CommandLine": "poa-tool tree-path"}}
+            }
+        })
         .to_string(),
         &mut out,
     );
@@ -531,8 +585,11 @@ fn agy_result_error_stops_the_turn() {
         &mut out,
     );
     parser.push_line(
-        &json!({"event": "step_update", "step_update": {"step_type": "agent_response", "text_delta": "late"}})
-            .to_string(),
+        &json!({
+            "event": "step_update",
+            "step_update": {"step_type": "agent_response", "text_delta": "late"}
+        })
+        .to_string(),
         &mut out,
     );
     assert_eq!(turn_error(&out), ("quota reached".to_string(), false));
@@ -569,7 +626,8 @@ fn codex_turn_streaming() {
         CliProvider::Codex,
         &[
             json!({"type": "thread.started", "thread_id": "th-9"}),
-            json!({"type": "item.started", "item": {"type": "web_search", "query": "poe2 patch 1.0"}}),
+            json!({"type": "item.started",
+                "item": {"type": "web_search", "query": "poe2 patch 1.0"}}),
             json!({"type": "item.completed",
                 "item": {"type": "agent_message", "text": "Lightning Arrow scales well."}}),
             json!({"type": "turn.completed",
@@ -588,9 +646,12 @@ fn codex_turn_streaming() {
 fn codex_final_message_after_progress() {
     for end_event in ["turn.completed", "turn.failed", "none"] {
         let mut lines = vec![
-            json!({"type": "item.completed", "item": {"type": "agent_message", "text": "Checking gear."}}),
-            json!({"type": "item.completed", "item": {"type": "agent_message", "text": "Checking passives."}}),
-            json!({"type": "item.completed", "item": {"type": "agent_message", "text": "Upgrade fire resistance."}}),
+            json!({"type": "item.completed",
+                "item": {"type": "agent_message", "text": "Checking gear."}}),
+            json!({"type": "item.completed",
+                "item": {"type": "agent_message", "text": "Checking passives."}}),
+            json!({"type": "item.completed",
+                "item": {"type": "agent_message", "text": "Upgrade fire resistance."}}),
         ];
         if end_event != "none" {
             lines.push(json!({"type": end_event}));
@@ -775,9 +836,11 @@ fn cursor_turn_streaming_and_duplicate_summary_skip() {
             json!({"type": "assistant", "timestamp_ms": 1_700_000_001,
                 "message": {"role": "assistant", "content": [{"type": "text", "text": "Use "}]}}),
             json!({"type": "assistant", "timestamp_ms": 1_700_000_002,
-                "message": {"role": "assistant", "content": [{"type": "text", "text": "Acrobatics."}]}}),
+                "message": {"role": "assistant",
+                    "content": [{"type": "text", "text": "Acrobatics."}]}}),
             json!({"type": "assistant",
-                "message": {"role": "assistant", "content": [{"type": "text", "text": "Use Acrobatics."}]}}),
+                "message": {"role": "assistant",
+                    "content": [{"type": "text", "text": "Use Acrobatics."}]}}),
             json!({"type": "result", "subtype": "success", "is_error": false,
                 "session_id": "cur-99", "result": "Use Acrobatics.",
                 "usage": {"input_tokens": 50, "output_tokens": 10}}),
@@ -826,7 +889,8 @@ fn copilot_amp_goose_turn_streaming() {
     let events = run_json(
         CliProvider::Goose,
         &[json!({"type": "message",
-            "message": {"role": "assistant", "content": [{"type": "text", "text": "Goose response."}]}})],
+            "message": {"role": "assistant",
+                "content": [{"type": "text", "text": "Goose response."}]}})],
         0,
         "",
     );
@@ -936,7 +1000,8 @@ fn codex_pending_message_does_not_repeat_streamed_text() {
         CliProvider::Codex,
         &[
             json!({"type": "agent_message_delta", "delta": "Hi"}),
-            json!({"type": "item.completed", "item": {"type": "agent_message", "text": "Hi there"}}),
+            json!({"type": "item.completed",
+                "item": {"type": "agent_message", "text": "Hi there"}}),
         ],
         0,
         "",

@@ -125,7 +125,8 @@ fn build_attempt(input: &PlanInput<'_>, provider: CliProvider) -> Attempt {
         input.pasted_item_count,
         &models,
     );
-    let bin_path = (input.bin_lookup)(&cli_bin);
+    // An empty path means the lookup found nothing usable, same as a miss.
+    let bin_path = (input.bin_lookup)(&cli_bin).filter(|path| !path.is_empty());
     let attempt = Attempt {
         provider,
         cli_bin,

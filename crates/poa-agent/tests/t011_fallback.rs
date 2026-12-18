@@ -243,6 +243,24 @@ fn plan_without_fallback_returns_only_usable_binaries() {
 }
 
 #[test]
+fn plan_treats_an_empty_bin_path_as_missing() {
+    let empty = |_: &str| Some(String::new());
+    let alone = plan(CliProvider::Agy, None, &no_cooldown, &empty);
+    assert!(alone.attempts.is_empty());
+    let with_fallback = plan(
+        CliProvider::Agy,
+        Some(CliProvider::Claude),
+        &no_cooldown,
+        &empty,
+    );
+    assert!(with_fallback.attempts.is_empty());
+    assert_eq!(
+        with_fallback.notes,
+        vec!["`agy` CLI not found — using claude CLI".to_string()]
+    );
+}
+
+#[test]
 fn plan_selects_models_per_provider_and_mode() {
     let fast = plan_cli_attempts(&PlanInput {
         primary: CliProvider::Agy,
