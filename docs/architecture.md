@@ -44,7 +44,8 @@ test fakes. Modules:
   `comparisons` (JSON) column alongside content and sources.
 - `app_settings` — `app_settings.json` read/write for opt-in settings.
 - `cache` — bounded in-memory TTL cache; optional Redis backend when `REDIS_URL` is set.
-- `http` — bounded blocking HTTP client wrapper and `Fetcher` trait for tests.
+- `client_log` — PoE 2 `Client.txt` tailer.
+- `net` — bounded blocking HTTP client wrapper and `Fetcher` trait for tests.
 
 ### `crates/poa-agent` — agent orchestration
 
@@ -56,7 +57,6 @@ test fakes. Modules:
   cleanup.
 - `equip` — `equip-compared` tool contract and overlay equip flow.
 - `hub` — overlay state, preferences, latest comparison, client log state, subscriber fan-out.
-- `client_log` — PoE 2 `Client.txt` tailer.
 
 ### `crates/poa-tools` — helper binaries
 

@@ -16,10 +16,6 @@ rust-version = "1.99"
 [workspace.dependencies]
 poa-core = { path = "crates/poa-core" }
 poa-agent = { path = "crates/poa-agent" }
-
-rune = { git = "https://github.com/anomalyco/rune", rev = "0a177b4b2ce05ecce3e2dc8b44e55c70a87e6e9d" }
-rune-kit = { git = "https://github.com/anomalyco/rune", rev = "0a177b4b2ce05ecce3e2dc8b44e55c70a87e6e9d", default-features = false, features = ["markdown"] }
-
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 ureq = "3"
@@ -30,6 +26,16 @@ base64 = "0.22"
 flate2 = "1"
 sha2 = "0.10"
 uuid = { version = "1", features = ["v4"] }
+
+[workspace.dependencies.rune]
+git = "https://github.com/anomalyco/rune"
+rev = "0a177b4b2ce05ecce3e2dc8b44e55c70a87e6e9d"
+
+[workspace.dependencies.rune-kit]
+git = "https://github.com/anomalyco/rune"
+rev = "0a177b4b2ce05ecce3e2dc8b44e55c70a87e6e9d"
+default-features = false
+features = ["markdown"]
 
 [workspace.lints.rust]
 warnings = "deny"
