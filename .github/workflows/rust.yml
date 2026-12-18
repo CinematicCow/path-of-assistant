@@ -1,0 +1,159 @@
+name: rust
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  push:
+    branches: [main]
+  workflow_dispatch:
+  schedule:
+    # Warm the read-only cache keys twice a day so PR runs restore instead of rebuild.
+    - cron: "17 */12 * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rust-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      app: ${{ steps.plan.outputs.app }}
+    env:
+      EVENT_NAME: ${{ github.event_name }}
+      BASE_SHA: ${{ github.event.pull_request.base.sha }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          # Full history so the PR base commit is always present for the diff.
+          fetch-depth: 0
+
+      - name: Detect app-affecting changes
+        id: plan
+        run: |
+          set -euo pipefail
+          # Only pull requests narrow the scope; other events keep Rune caches warm.
+          if [ "$EVENT_NAME" != "pull_request" ]; then
+            echo "app=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # A missing base (fork PR or first push) must not skip full validation.
+          if [ -z "$BASE_SHA" ]; then
+            echo "app=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if ! changed=$(git diff --name-only "$BASE_SHA"...HEAD); then
+            echo "app=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          app_pattern='^(crates/poa-app/|assets/'
+          app_pattern+='|Cargo\.toml$|Cargo\.lock$|rust-toolchain\.toml$'
+          app_pattern+='|\.cargo/|\.github/workflows/rust\.yml$)'
+          if printf '%s\n' "$changed" | grep -Eq "$app_pattern"; then
+            echo "app=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "app=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  format:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        run: rustup toolchain install
+
+      # cargo fmt has no --locked option.
+      - name: Format
+        run: cargo fmt --all -- --check
+
+  check:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        run: rustup toolchain install
+
+      - name: Cache cargo registry, git and target
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          shared-key: rust-check
+          cache-on-failure: true
+          save-if: >-
+            ${{ github.ref == format('refs/heads/{0}',
+            github.event.repository.default_branch) ||
+            github.event_name == 'workflow_dispatch' }}
+
+      - name: Install Rune Linux runtime libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends \
+            libxkbcommon0 libwayland-client0
+
+      # Always lint the whole workspace; --no-deps keeps it to our crates.
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --no-deps --locked -- -D warnings
+
+      - name: Test and build
+        env:
+          APP: ${{ needs.plan.outputs.app }}
+        run: |
+          if [ "$APP" = "true" ]; then
+            cargo test --workspace --locked
+            cargo build --workspace --locked
+          else
+            cargo test --locked -p poa-core -p poa-agent -p poa-tools
+            cargo build --locked -p poa-core -p poa-agent -p poa-tools
+          fi
+
+  release:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        run: rustup toolchain install
+
+      - name: Cache cargo registry, git and target
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          shared-key: rust-release
+          cache-on-failure: true
+          save-if: >-
+            ${{ github.ref == format('refs/heads/{0}',
+            github.event.repository.default_branch) ||
+            github.event_name == 'workflow_dispatch' }}
+
+      - name: Install Rune Linux runtime libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends \
+            libxkbcommon0 libwayland-client0
+
+      - name: Build release
+        env:
+          APP: ${{ needs.plan.outputs.app }}
+        run: |
+          if [ "$APP" = "true" ]; then
+            cargo build --release --workspace --locked
+          else
+            cargo build --release --locked -p poa-core -p poa-agent -p poa-tools
+          fi

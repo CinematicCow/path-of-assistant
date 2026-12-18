@@ -1,0 +1,83 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/poa-core",
+    "crates/poa-agent",
+    "crates/poa-tools",
+    "crates/poa-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+rust-version = "1.99"
+
+[workspace.dependencies]
+poa-core = { path = "crates/poa-core" }
+poa-agent = { path = "crates/poa-agent" }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+ureq = { version = "3", default-features = false, features = ["native-tls", "gzip"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
+roxmltree = "0.21"
+regex = "1"
+base64 = "0.22"
+flate2 = "1"
+sha2 = "0.10"
+uuid = { version = "1", features = ["v4"] }
+
+[workspace.dependencies.rune]
+git = "https://github.com/anomalyco/rune"
+rev = "0a177b4b2ce05ecce3e2dc8b44e55c70a87e6e9d"
+
+[workspace.dependencies.rune-kit]
+git = "https://github.com/anomalyco/rune"
+rev = "0a177b4b2ce05ecce3e2dc8b44e55c70a87e6e9d"
+default-features = false
+features = ["markdown"]
+
+[workspace.lints.rust]
+warnings = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+
+# Line tables only keep dev backtraces useful without paying for full debuginfo.
+# Unpacked split debuginfo avoids macOS dsymutil packing; unsupported targets ignore it.
+[profile.dev]
+debug = "line-tables-only"
+split-debuginfo = "unpacked"
+codegen-units = 32
+
+# Dependencies are rarely stepped through; compile them without debuginfo.
+[profile.dev.package."*"]
+debug = false
+codegen-units = 16
+
+# Build scripts and proc macros run once; keep their compile cheap.
+[profile.dev.build-override]
+opt-level = 0
+debug = 0
+
+# Tests keep dev's assertions and overflow checks but drop debuginfo.
+[profile.test]
+opt-level = 0
+debug = 0
+strip = "debuginfo"
+codegen-units = 16
+
+# LTO stays off for now: the port is a working model first, and full LTO makes
+# every release build slow. Revisit once the port is feature-complete.
+[profile.release]
+opt-level = 3
+lto = false
+codegen-units = 16
+strip = "symbols"
+panic = "abort"
+
+# Proc macros and build scripts expand small inputs; -O2 there burns CPU for no gain.
+[profile.release.build-override]
+opt-level = 0
+debug = 0

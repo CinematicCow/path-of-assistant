@@ -1,0 +1,22 @@
+[package]
+name = "poa-tools"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+poa-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+ureq.workspace = true
+
+[[bin]]
+name = "poa-mcp"
+path = "src/bin/poa-mcp.rs"
+
+[[bin]]
+name = "poa-tool"
+path = "src/bin/poa-tool.rs"
+
+[lints]
+workspace = true

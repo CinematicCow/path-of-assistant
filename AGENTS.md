@@ -29,3 +29,13 @@ This repository is a local-first **Path of Exile 2** Hybrid Workspace (FastAPI b
   - Windows: `cd frontend && $env:NEXT_PUBLIC_API_URL=""; npm run build`
   - macOS/Linux: `cd frontend && NEXT_PUBLIC_API_URL="" npm run build`
 - **Never commit secrets or local personal state:** Keep `backend/.env` and `backend/data/sessions.db` untracked.
+
+## Rust port (in progress)
+
+The original Python/Next.js app is the reference for behavior. The Rust port lives beside it in a Cargo workspace (`crates/poa-core`, `poa-agent`, `poa-tools`, `poa-app`) and does not change the original app's behavior.
+
+- **Architecture:** [`docs/architecture.md`](docs/architecture.md) describes the crates, data compatibility, threading, and risks.
+- **Parity:** [`docs/parity-matrix.md`](docs/parity-matrix.md) maps each original feature to its Rust target and task.
+- **Verify:** run [`scripts/check.sh`](scripts/check.sh) for format, lint, and tests. CI runs the same checks in `.github/workflows/rust.yml`.
+- **UI toolkit:** the desktop UI uses Rune (`anomalyco/rune`), pinned in `Cargo.toml` to commit `0a177b4b2ce05ecce3e2dc8b44e55c70a87e6e9d`. Bump the pin only after re-checking the API.
+- **Reference behavior:** when in doubt, match what the Python/Next.js app in this repository does at v1.5.1.
