@@ -497,17 +497,12 @@ impl PassiveTree {
         main_tree_only: bool,
         prefer_near: Option<&str>,
     ) -> Option<String> {
-        let mut filtered = self.candidate_ids(query, main_tree_only);
-        if filtered.is_empty() {
-            return None;
+        let filtered = self.candidate_ids(query, main_tree_only);
+        if filtered.len() <= 1 {
+            return filtered.into_iter().next();
         }
-        if filtered.len() > 1
-            && let Some(anchor) = prefer_near
-            && let Some(distances) = self.distances_from(anchor)
-        {
-            filtered.sort_by_key(|id| distances.get(id).copied().unwrap_or(UNREACHABLE_DISTANCE));
-        }
-        filtered.into_iter().next()
+        let distances = prefer_near.and_then(|anchor| self.distances_from(anchor));
+        nearest_candidate(filtered, distances.as_ref())
     }
 
     /// The shortest path from any source to a target, or `None` when unreachable.
@@ -627,15 +622,7 @@ impl PassiveTree {
                 error: "Provide at least one target Keystone or Notable name.".to_string(),
             });
         }
-        let mut remaining: Vec<(String, String)> = Vec::new();
-        let mut not_found: Vec<String> = Vec::new();
-        for target_name in targets.iter().take(TARGETS_MAX) {
-            match self.resolve_node_id_filtered(target_name, true, Some(&start_id)) {
-                Some(target_id) => remaining.push((target_name.clone(), target_id)),
-                None => not_found.push(target_name.clone()),
-            }
-        }
-        debug_assert!(remaining.len() + not_found.len() <= TARGETS_MAX);
+        let (remaining, mut not_found) = self.resolve_plan_targets(targets, &start_id);
         if remaining.is_empty() {
             return PlanPathResult::Error(ErrorOutput {
                 error: format!(
@@ -678,6 +665,33 @@ impl PassiveTree {
             not_found,
             route,
         })
+    }
+
+    /// Resolve up to eight target names, each to its copy nearest the start.
+    fn resolve_plan_targets(
+        &self,
+        targets: &[String],
+        start_id: &str,
+    ) -> (Vec<(String, String)>, Vec<String>) {
+        // One BFS from the start serves every target's nearest-copy choice.
+        let start_distances = self.distances_from(start_id);
+        debug_assert!(
+            start_distances
+                .as_ref()
+                .is_some_and(|d| d.contains_key(start_id))
+        );
+        let mut remaining: Vec<(String, String)> = Vec::new();
+        let mut not_found: Vec<String> = Vec::new();
+        for target_name in targets.iter().take(TARGETS_MAX) {
+            let candidates = self.candidate_ids(target_name, true);
+            match nearest_candidate(candidates, start_distances.as_ref()) {
+                Some(target_id) => remaining.push((target_name.clone(), target_id)),
+                None => not_found.push(target_name.clone()),
+            }
+        }
+        debug_assert!(remaining.len() + not_found.len() <= TARGETS_MAX);
+        debug_assert!(remaining.iter().all(|(_, id)| self.node(id).is_some()));
+        (remaining, not_found)
     }
 
     /// Plan the cheapest route from the nodes a character already has.
@@ -1531,6 +1545,21 @@ fn reconstruct_path(parent: &HashMap<String, Option<String>>, target: &str) -> V
     debug_assert_eq!(path.iter().collect::<HashSet<_>>().len(), path.len());
     debug_assert!(path.len() <= parent.len());
     path
+}
+
+/// Pick the candidate nearest the anchor. The sort is stable, so ties keep candidate order.
+fn nearest_candidate(
+    mut candidates: Vec<String>,
+    distances: Option<&HashMap<String, usize>>,
+) -> Option<String> {
+    let count = candidates.len();
+    if count > 1
+        && let Some(distances) = distances
+    {
+        candidates.sort_by_key(|id| distances.get(id).copied().unwrap_or(UNREACHABLE_DISTANCE));
+    }
+    debug_assert_eq!(candidates.len(), count);
+    candidates.into_iter().next()
 }
 
 fn layout_node_type(node: &TreeNode) -> &'static str {
