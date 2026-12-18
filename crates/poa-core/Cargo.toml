@@ -1,0 +1,20 @@
+[package]
+name = "poa-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+ureq.workspace = true
+rusqlite.workspace = true
+roxmltree.workspace = true
+regex.workspace = true
+base64.workspace = true
+flate2.workspace = true
+sha2.workspace = true
+uuid.workspace = true
+
+[lints]
+workspace = true
