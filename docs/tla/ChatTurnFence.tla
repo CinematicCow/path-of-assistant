@@ -3,8 +3,12 @@
 \* answer. A cancelled or superseded worker can never apply a late token or
 \* save a stale final answer.
 \*
-\* Design: poa-app::bridge (generation fence, bounded worker queue) and
+\* Design: poa-app::bridge (generation fence, bounded worker pool) and
 \* poa-agent::chat (streamed tokens, one final answer per turn).
+\*
+\* The bridge MUST cap concurrent reply workers at MaxWorkers. It spawns one
+\* task per start_reply today, so the cap is still missing (issues #8, #25).
+\* MAX_QUEUED_EVENTS bounds the event channel, not the workers.
 EXTENDS Naturals, FiniteSets
 
 CONSTANTS MaxGen, MaxWorkers
@@ -28,8 +32,9 @@ Init ==
     /\ lastApplyCurrent = 1
     /\ tokensAfterFinal = {}
 
-\* UI starts a turn: new generation, new worker, streaming.
-\* The previous worker stays in flight until it reports Done.
+\* UI starts a turn: new generation, new worker, streaming. The previous
+\* worker stays in flight until it reports Done, so the worker cap is the
+\* only bound on the pool.
 Start ==
     /\ current < MaxGen
     /\ Cardinality(inflight) < MaxWorkers
@@ -39,21 +44,22 @@ Start ==
     /\ UNCHANGED <<savedCount, finalized, lastApplyId, lastApplyCurrent,
                    tokensAfterFinal>>
 
-\* UI cancels: the generation advances, the old worker keeps running.
+\* UI cancels: the bridge always advances the generation, even while idle.
+\* The old worker keeps running until it reports Done.
 Cancel ==
-    /\ status = "Streaming"
     /\ current < MaxGen
     /\ current' = current + 1
     /\ status' = "Idle"
     /\ UNCHANGED <<inflight, savedCount, finalized, lastApplyId,
                    lastApplyCurrent, tokensAfterFinal>>
 
-\* A worker token applies only when its id is current and the UI streams.
-\* Otherwise the bridge drops it: a dropped token changes no state.
+\* A worker token applies only when its id is current and has not saved.
+\* The finalized check, not status, stops a late token; otherwise the
+\* invariant would hold by construction. A dropped token changes nothing.
 WorkerToken(id) ==
     /\ id \in inflight
     /\ id = current
-    /\ status = "Streaming"
+    /\ id \notin finalized
     /\ lastApplyId' = id
     /\ lastApplyCurrent' = current
     /\ tokensAfterFinal' = tokensAfterFinal \cup ({id} \cap finalized)
@@ -102,7 +108,7 @@ OnlyCurrentApplied == lastApplyId = 0 \/ lastApplyId = lastApplyCurrent
 \* A generation saves at most one answer.
 SavedAtMostOnce == \A g \in Gens : savedCount[g] <= 1
 
-\* The in-flight set never grows past the bridge cap.
+\* The in-flight set never grows past the bridge worker cap.
 InFlightBounded == Cardinality(inflight) <= MaxWorkers
 
 \* No token applies after its generation saved the final answer.
