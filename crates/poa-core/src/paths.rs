@@ -1,6 +1,7 @@
 //! Data directory resolution and bundled asset lookup.
 
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 /// Directory name used under the platform user data root.
 pub const APP_DIR_NAME: &str = "Path of Assistant";
@@ -53,8 +54,8 @@ pub fn platform_data_dir(dirs: &PlatformDirs<'_>) -> Option<PathBuf> {
 
 /// The runtime data directory.
 ///
-/// The last resort is the temp directory, used only when the OS exposes no home or app data
-/// path, so the function stays total without panicking.
+/// When no home or app-data path exists, the fallback is a private, per-process directory
+/// under the temp root. A shared predictable name would invite symlink attacks.
 pub fn data_dir() -> PathBuf {
     let home = env_path("HOME").or_else(|| env_path("USERPROFILE"));
     let xdg_data_home = env_path("XDG_DATA_HOME");
@@ -68,7 +69,30 @@ pub fn data_dir() -> PathBuf {
     let platform = platform_data_dir(&dirs);
     let poa_data_dir = env_path("POA_DATA_DIR");
     let resolved = data_dir_from(poa_data_dir.as_deref(), platform.as_deref());
-    resolved.unwrap_or_else(|| std::env::temp_dir().join(APP_DIR_NAME))
+    resolved.unwrap_or_else(private_temp_data_dir)
+}
+
+/// A private fallback directory under the temp root, used when no home path exists.
+fn private_temp_data_dir() -> PathBuf {
+    let token = private_temp_token();
+    assert!(!token.is_empty(), "fallback token is not empty");
+    std::env::temp_dir().join(format!("{APP_DIR_NAME_UNIX}-{token}"))
+}
+
+/// Random per-process token for the fallback directory name.
+///
+/// `RandomState` is seeded by the OS, so another user cannot predict the name. The token is
+/// cached: every path helper in one process must agree on one directory.
+fn private_temp_token() -> &'static str {
+    static TOKEN: OnceLock<String> = OnceLock::new();
+    TOKEN.get_or_init(|| {
+        use std::hash::{BuildHasher, Hasher};
+        let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+        hasher.write_u32(std::process::id());
+        let token = format!("{:016x}", hasher.finish());
+        debug_assert_eq!(token.len(), 16, "token is 16 hex digits");
+        token
+    })
 }
 
 /// Create the data directory and its parents, returning the resolved path.
@@ -77,11 +101,39 @@ pub fn ensure_data_dir() -> Result<PathBuf, std::io::Error> {
 }
 
 /// Create `dir` and its parents. Split from [`ensure_data_dir`] so tests use a temp path.
+///
+/// New directories are owner-only on Unix. A final component that is a symlink is refused,
+/// so a planted link cannot redirect writes.
 pub fn ensure_dir(dir: &Path) -> Result<PathBuf, std::io::Error> {
     assert!(!dir.as_os_str().is_empty(), "directory path is not empty");
-    std::fs::create_dir_all(dir)?;
+    create_owner_only_dir(dir)?;
+    reject_symlink(dir)?;
     debug_assert!(dir.exists(), "created directory exists");
     Ok(dir.to_path_buf())
+}
+
+fn create_owner_only_dir(dir: &Path) -> Result<(), std::io::Error> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(dir)
+}
+
+/// Refuse a symlink at `dir`. `create_dir_all` follows links, so the check runs after.
+fn reject_symlink(dir: &Path) -> Result<(), std::io::Error> {
+    let metadata = std::fs::symlink_metadata(dir)?;
+    if metadata.file_type().is_symlink() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("refusing symlink directory: {}", dir.display()),
+        ));
+    }
+    debug_assert!(metadata.is_dir(), "ensured path is a directory");
+    Ok(())
 }
 
 pub fn sessions_db() -> PathBuf {
@@ -151,4 +203,33 @@ pub fn asset_bytes(name: &str) -> Option<&'static [u8]> {
     };
     debug_assert!(!bytes.is_empty(), "bundled asset is not empty");
     Some(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fallback_directory_is_private_and_stable() {
+        let token = private_temp_token();
+        assert_eq!(token.len(), 16, "token is 16 hex digits");
+        assert!(
+            token.chars().all(|character| character.is_ascii_hexdigit()),
+            "token is hexadecimal"
+        );
+        assert_eq!(
+            private_temp_token(),
+            token,
+            "token is stable in one process"
+        );
+        let path = private_temp_data_dir();
+        assert!(path.starts_with(std::env::temp_dir()));
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default();
+        assert!(name.starts_with(APP_DIR_NAME_UNIX));
+        assert!(name.ends_with(token));
+        assert_ne!(path, std::env::temp_dir().join(APP_DIR_NAME));
+    }
 }

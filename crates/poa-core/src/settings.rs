@@ -22,6 +22,18 @@ pub const DEFAULT_CACHE_TTL_SECONDS: u64 = 43_200;
 pub const DEFAULT_MAX_PAGE_CHARS: usize = 12_000;
 pub const DEFAULT_CORS_ORIGINS: &str = "http://localhost:3000,http://localhost:3001";
 
+/// Accepted timeout range in seconds. A longer timeout can stall a session for minutes.
+pub const MIN_TIMEOUT_SECONDS: u64 = 1;
+pub const MAX_TIMEOUT_SECONDS: u64 = 600;
+
+/// Accepted cache lifetime range in seconds. Zero disables caching; 30 days is the stale limit.
+pub const MIN_CACHE_TTL_SECONDS: u64 = 0;
+pub const MAX_CACHE_TTL_SECONDS: u64 = 2_592_000;
+
+/// Accepted range for page text sent to a model.
+pub const MIN_MAX_PAGE_CHARS: usize = 1;
+pub const MAX_MAX_PAGE_CHARS: usize = 1_000_000;
+
 /// Local AI CLI runtime provider, matching the Python `CliProvider` literal.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CliProvider {
@@ -199,7 +211,7 @@ impl ProviderSettings {
 }
 
 /// Every setting from config.py plus the Rust-only data and env file paths.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Settings {
     pub cli_provider: CliProvider,
     pub cli_timeout_seconds: u64,
@@ -242,6 +254,44 @@ impl Default for Settings {
     }
 }
 
+/// Manual `Debug` keeps secrets out of logs: keys, tokens, and the Client.txt path are hidden.
+impl fmt::Debug for Settings {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Settings")
+            .field("cli_provider", &self.cli_provider)
+            .field("cli_timeout_seconds", &self.cli_timeout_seconds)
+            .field("cli_fallback_provider", &self.cli_fallback_provider)
+            .field("agy_timeout_seconds", &self.agy_timeout_seconds)
+            .field("providers", &self.providers)
+            .field("redis_url", &Secret(&self.redis_url))
+            .field("tavily_api_key", &Secret(&self.tavily_api_key))
+            .field("jina_api_key", &Secret(&self.jina_api_key))
+            .field("poe2_client_txt", &Secret(&self.poe2_client_txt))
+            .field("pob2_install_dir", &self.pob2_install_dir)
+            .field("trade_price_check_enabled", &self.trade_price_check_enabled)
+            .field("cache_ttl_seconds", &self.cache_ttl_seconds)
+            .field("max_page_chars", &self.max_page_chars)
+            .field("cors_origins", &self.cors_origins)
+            .field("poa_data_dir", &self.poa_data_dir)
+            .field("env_file", &self.env_file)
+            .finish()
+    }
+}
+
+/// Debug view of a secret: an empty value stays visible, any value is hidden.
+struct Secret<'a>(&'a str);
+
+impl fmt::Debug for Secret<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.0.is_empty() {
+            formatter.write_str("\"\"")
+        } else {
+            formatter.write_str("\"[redacted]\"")
+        }
+    }
+}
+
 /// A settings failure. Invalid data is reported, never silently replaced.
 #[derive(Debug)]
 pub enum SettingsError {
@@ -263,6 +313,12 @@ pub enum SettingsError {
         key: String,
         value: String,
     },
+    OutOfRange {
+        key: String,
+        value: String,
+        min: String,
+        max: String,
+    },
 }
 
 impl fmt::Display for SettingsError {
@@ -283,6 +339,12 @@ impl fmt::Display for SettingsError {
             SettingsError::InvalidValue { key, value } => {
                 write!(formatter, "invalid value for {key}: {value}")
             }
+            SettingsError::OutOfRange {
+                key,
+                value,
+                min,
+                max,
+            } => write!(formatter, "{key} is {value}, outside {min}..={max}"),
         }
     }
 }
@@ -331,11 +393,19 @@ impl Settings {
         let providers = resolve_providers(&resolver)?;
         let settings = Settings {
             cli_provider: resolver.provider("CLI_PROVIDER", CliProvider::default())?,
-            cli_timeout_seconds: resolver
-                .parsed("CLI_TIMEOUT_SECONDS", DEFAULT_CLI_TIMEOUT_SECONDS)?,
+            cli_timeout_seconds: resolver.bounded(
+                "CLI_TIMEOUT_SECONDS",
+                DEFAULT_CLI_TIMEOUT_SECONDS,
+                MIN_TIMEOUT_SECONDS,
+                MAX_TIMEOUT_SECONDS,
+            )?,
             cli_fallback_provider: resolver.string("CLI_FALLBACK_PROVIDER", ""),
-            agy_timeout_seconds: resolver
-                .parsed("AGY_TIMEOUT_SECONDS", DEFAULT_AGY_TIMEOUT_SECONDS)?,
+            agy_timeout_seconds: resolver.bounded(
+                "AGY_TIMEOUT_SECONDS",
+                DEFAULT_AGY_TIMEOUT_SECONDS,
+                MIN_TIMEOUT_SECONDS,
+                MAX_TIMEOUT_SECONDS,
+            )?,
             providers,
             redis_url: resolver.string("REDIS_URL", ""),
             tavily_api_key: resolver.string("TAVILY_API_KEY", ""),
@@ -343,8 +413,18 @@ impl Settings {
             poe2_client_txt: resolver.string("POE2_CLIENT_TXT", ""),
             pob2_install_dir: resolver.string("POB2_INSTALL_DIR", ""),
             trade_price_check_enabled: resolver.boolean("TRADE_PRICE_CHECK_ENABLED", false)?,
-            cache_ttl_seconds: resolver.parsed("CACHE_TTL_SECONDS", DEFAULT_CACHE_TTL_SECONDS)?,
-            max_page_chars: resolver.parsed("MAX_PAGE_CHARS", DEFAULT_MAX_PAGE_CHARS)?,
+            cache_ttl_seconds: resolver.bounded(
+                "CACHE_TTL_SECONDS",
+                DEFAULT_CACHE_TTL_SECONDS,
+                MIN_CACHE_TTL_SECONDS,
+                MAX_CACHE_TTL_SECONDS,
+            )?,
+            max_page_chars: resolver.bounded(
+                "MAX_PAGE_CHARS",
+                DEFAULT_MAX_PAGE_CHARS,
+                MIN_MAX_PAGE_CHARS,
+                MAX_MAX_PAGE_CHARS,
+            )?,
             cors_origins: resolver.string("CORS_ORIGINS", DEFAULT_CORS_ORIGINS),
             poa_data_dir: resolver.path("POA_DATA_DIR"),
             env_file: resolver.path("POA_ENV_FILE"),
@@ -569,6 +649,26 @@ impl<'a> Resolver<'a> {
             }),
             None => Ok(default),
         }
+    }
+
+    /// A parsed value inside an inclusive range. Out-of-range data is an error, not clamped.
+    fn bounded<T>(&self, key: &str, default: T, min: T, max: T) -> Result<T, SettingsError>
+    where
+        T: FromStr + PartialOrd + fmt::Display,
+    {
+        assert!(min <= max, "range bounds are ordered");
+        let value = self.parsed(key, default)?;
+        if value < min || value > max {
+            return Err(SettingsError::OutOfRange {
+                key: key.to_string(),
+                value: value.to_string(),
+                min: min.to_string(),
+                max: max.to_string(),
+            });
+        }
+        debug_assert!(value >= min);
+        debug_assert!(value <= max);
+        Ok(value)
     }
 
     fn boolean(&self, key: &str, default: bool) -> Result<bool, SettingsError> {
