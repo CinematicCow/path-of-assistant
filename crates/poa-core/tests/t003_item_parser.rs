@@ -599,3 +599,76 @@ fn serializes_like_the_python_api_shape() {
         Some(0)
     );
 }
+
+#[test]
+fn huge_resistance_and_highlight_values_saturate() {
+    let huge = "9".repeat(30);
+    let text = format!(
+        "Item Class: Rings\nRarity: Rare\nRuby Ring\n--------\nItem Level: 1\n--------\n\
+         +{huge}% to all Elemental Resistances\n\
+         +{huge}% to Fire Resistance\n\
+         +{huge}% to Cold Resistance\n\
+         +{huge}% to Lightning Resistance\n\
+         +{huge}% to Chaos Resistance\n\
+         +{huge} to maximum Life\n\
+         +{huge} to maximum Mana\n\
+         +{huge} to maximum Energy Shield\n\
+         +{huge} to Spirit\n\
+         {huge}% increased Movement Speed\n"
+    );
+    let ring = single(&text);
+    let resistances = ring.resistances.expect("resistances");
+    assert_eq!(resistances.fire, Some(i64::MAX));
+    assert_eq!(resistances.cold, Some(i64::MAX));
+    assert_eq!(resistances.lightning, Some(i64::MAX));
+    assert_eq!(resistances.chaos, Some(i64::MAX));
+    assert_eq!(resistances.total_elemental_res, Some(i64::MAX));
+    let highlights = ring.highlights.expect("highlights");
+    assert_eq!(highlights.max_life, Some(i64::MAX));
+    assert_eq!(highlights.max_mana, Some(i64::MAX));
+    assert_eq!(highlights.max_es, Some(i64::MAX));
+    assert_eq!(highlights.spirit, Some(i64::MAX));
+    assert_eq!(highlights.movement_speed, Some(i64::MAX));
+}
+
+#[test]
+fn huge_item_numbers_do_not_panic() {
+    let huge = "9".repeat(400);
+    let text = format!(
+        "Item Class: Bows\nRarity: Rare\nHuge Bow\nShortbow\n--------\n\
+         Quality: +{huge}%\n\
+         Physical Damage: {huge}-{huge}\n\
+         Critical Hit Chance: {huge}%\n\
+         Attacks per Second: {huge}\n\
+         --------\nItem Level: {huge}\n--------\n\
+         +{huge} to maximum Life\n"
+    );
+    let item = single(&text);
+    assert_eq!(item.quality, i64::MAX);
+    assert_eq!(item.item_level, Some(i64::MAX));
+    let dps = item.dps.as_ref().expect("dps block");
+    assert!(dps.attacks_per_second.is_infinite());
+    assert!(dps.physical_dps.is_infinite());
+    // Non-finite floats serialize as null; serialization must not fail.
+    let _ = serde_json::to_value(&item).expect("serializes");
+}
+
+#[test]
+fn nan_text_in_item_lines_is_ignored() {
+    let text = "Item Class: Rings\nRarity: Rare\nRuby Ring\n--------\n\
+                Quality: NaN\nAttacks per Second: NaN\nCritical Hit Chance: NaN\n\
+                Physical Damage: NaN-NaN\n--------\nItem Level: 1\n";
+    let item = single(text);
+    assert_eq!(item.quality, 0);
+    assert!(item.dps.is_none());
+}
+
+#[test]
+fn exponent_notation_is_read_as_its_leading_number() {
+    let text = "Item Class: Bows\nRarity: Rare\nShortbow\n--------\n\
+                Quality: 1e400%\nAttacks per Second: 1e400\n--------\nItem Level: 1\n";
+    let item = single(text);
+    // NUMBER_RE reads the leading digits, as the Python original did.
+    assert_eq!(item.quality, 1);
+    assert_eq!(item.properties["attacks_per_second"].as_f64(), Some(1.0));
+}

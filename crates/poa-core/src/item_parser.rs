@@ -767,9 +767,11 @@ fn parse_group_f64(caps: &Captures<'_>, index: usize) -> f64 {
 }
 
 /// Truncates toward zero like Python's `int(float)`. Values beyond `i64` saturate; Python
-/// raises OverflowError for them instead.
+/// raises OverflowError for them instead. NaN has no integer and becomes zero.
 fn truncate_to_i64(value: f64) -> i64 {
-    debug_assert!(!value.is_nan(), "item numbers are never NaN");
+    if value.is_nan() {
+        return 0;
+    }
     value as i64
 }
 
@@ -807,21 +809,21 @@ fn aggregate_mods(mods: &[String]) -> (Option<Resistances>, Option<Highlights>) 
         }
         let resistance = &*RESISTANCE_PATTERNS;
         if let Some(value) = matched_value(&resistance.all_elemental, line) {
-            fire += value;
-            cold += value;
-            lightning += value;
+            fire = fire.saturating_add(value);
+            cold = cold.saturating_add(value);
+            lightning = lightning.saturating_add(value);
         }
         if let Some(value) = matched_value(&resistance.fire, line) {
-            fire += value;
+            fire = fire.saturating_add(value);
         }
         if let Some(value) = matched_value(&resistance.cold, line) {
-            cold += value;
+            cold = cold.saturating_add(value);
         }
         if let Some(value) = matched_value(&resistance.lightning, line) {
-            lightning += value;
+            lightning = lightning.saturating_add(value);
         }
         if let Some(value) = matched_value(&resistance.chaos, line) {
-            chaos += value;
+            chaos = chaos.saturating_add(value);
         }
         let key_stats = &*HIGHLIGHT_PATTERNS;
         accumulate(&mut highlights.max_life, &key_stats.max_life, line);
@@ -835,12 +837,14 @@ fn aggregate_mods(mods: &[String]) -> (Option<Resistances>, Option<Highlights>) 
         );
     }
     let has_resistance = fire > 0 || cold > 0 || lightning > 0 || chaos > 0;
+    // Python ints never overflow; i64 sums saturate at the bound.
+    let elemental_total = fire.saturating_add(cold).saturating_add(lightning);
     let resistances = has_resistance.then(|| Resistances {
         fire: positive(fire),
         cold: positive(cold),
         lightning: positive(lightning),
         chaos: positive(chaos),
-        total_elemental_res: Some(fire + cold + lightning),
+        total_elemental_res: Some(elemental_total),
     });
     let highlights = (!highlights.is_empty()).then_some(highlights);
     (resistances, highlights)
@@ -858,7 +862,7 @@ fn matched_value(regex: &Regex, line: &str) -> Option<i64> {
 
 fn accumulate(slot: &mut Option<i64>, regex: &Regex, line: &str) {
     if let Some(value) = matched_value(regex, line) {
-        *slot = Some(slot.unwrap_or(0) + value);
+        *slot = Some(slot.unwrap_or(0).saturating_add(value));
     }
 }
 

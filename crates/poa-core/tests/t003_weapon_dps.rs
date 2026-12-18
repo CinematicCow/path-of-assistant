@@ -202,6 +202,33 @@ fn pob_range_lines_without_known_ranges_keep_their_text() {
 }
 
 #[test]
+fn non_finite_range_factors_use_the_default_range() {
+    for tag in ["NaN", "inf", "-inf", "1e400"] {
+        let line = format!("{{range:{tag}}}(120-160)% increased Physical Damage");
+        assert_eq!(
+            resolve_pob_range(&line, DEFAULT_RANGE),
+            "140% increased Physical Damage",
+            "{tag}"
+        );
+    }
+}
+
+#[test]
+fn huge_range_endpoints_saturate_without_panicking() {
+    assert_eq!(
+        resolve_pob_range(
+            "(10000000000000000000-10000000000000000000)% increased Physical Damage",
+            DEFAULT_RANGE
+        ),
+        "9223372036854775807% increased Physical Damage"
+    );
+    let huge = "9".repeat(400);
+    let line = format!("{{range:0.5}}({huge}-{huge})% increased Physical Damage");
+    let resolved = resolve_pob_range(&line, DEFAULT_RANGE);
+    assert!(resolved.contains(&huge), "{resolved}");
+}
+
+#[test]
 fn pob_item_with_range_lines_counts_them_in_the_weapon_dps() {
     let lines = mods(&[
         "{range:0.5}(120-160)% increased Physical Damage",
@@ -211,6 +238,16 @@ fn pob_item_with_range_lines_counts_them_in_the_weapon_dps() {
     // 15-31 base * 2.4 * 1.2 = 43.2-89.28; 1.1 aps * 1.1 = 1.21
     assert_eq!((dps.physical_min, dps.physical_max), (Some(43), Some(89)));
     assert_eq!(dps.attacks_per_second, 1.21);
+}
+
+#[test]
+fn huge_finite_added_damage_saturates_instead_of_panicking() {
+    let lines = mods(&["Adds 10000000000000000000 to 10000000000000000000 Physical Damage"]);
+    let dps = weapon_dps_from_base(Some("Recurve Bow"), &lines, Some(0.0)).expect("known base");
+    assert_eq!(dps.physical_min, Some(i64::MAX));
+    assert_eq!(dps.physical_max, Some(i64::MAX));
+    assert!(dps.physical_dps.is_finite());
+    assert!(dps.total_dps.is_finite());
 }
 
 #[test]
@@ -229,11 +266,33 @@ fn malformed_mods_are_ignored() {
 }
 
 #[test]
-#[should_panic(expected = "weapon numbers are finite")]
-fn absurd_increased_damage_is_rejected_loudly() {
-    // Python raises OverflowError on the same line: inf cannot become an integer.
+fn absurd_increased_damage_is_ignored() {
+    // A 400-digit percentage parses to infinity; it must not abort the process.
     let huge = format!("{}% increased Physical Damage", "9".repeat(400));
-    let _ = weapon_dps_from_base(Some("Recurve Bow"), &[huge], Some(0.0));
+    let dps = weapon_dps_from_base(Some("Recurve Bow"), &[huge], Some(0.0)).expect("known base");
+    assert_eq!((dps.physical_min, dps.physical_max), (Some(15), Some(31)));
+}
+
+#[test]
+fn non_finite_mod_values_are_ignored() {
+    let huge = "9".repeat(400);
+    let lines = [
+        format!("{huge}% increased Attack Speed"),
+        format!("{huge}% increased Critical Hit Chance"),
+        format!("+{huge}% to Critical Hit Chance"),
+        format!("Adds {huge} to {huge} Fire Damage"),
+    ];
+    let dps = weapon_dps_from_base(Some("Recurve Bow"), &lines, Some(0.0)).expect("known base");
+    let plain = weapon_dps_from_base(Some("Recurve Bow"), &[], Some(0.0)).expect("known base");
+    assert_eq!(dps, plain);
+}
+
+#[test]
+fn huge_finite_quality_saturates_damage_endpoints() {
+    let dps = weapon_dps_from_base(Some("Recurve Bow"), &[], Some(f64::MAX)).expect("known base");
+    assert_eq!(dps.physical_min, Some(i64::MAX));
+    assert_eq!(dps.physical_max, Some(i64::MAX));
+    assert!(dps.physical_dps.is_finite());
 }
 
 #[test]
@@ -258,9 +317,35 @@ fn base_type_lookup_trims_whitespace() {
 }
 
 #[test]
-#[should_panic(expected = "quality is a finite percentage")]
-fn non_finite_quality_is_rejected() {
-    let _ = weapon_dps_from_base(Some("Recurve Bow"), &[], Some(f64::NAN));
+fn non_finite_quality_is_ignored() {
+    let plain = weapon_dps_from_base(Some("Recurve Bow"), &[], Some(0.0)).expect("known base");
+    for quality in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let dps =
+            weapon_dps_from_base(Some("Recurve Bow"), &[], Some(quality)).expect("known base");
+        assert_eq!(dps, plain, "{quality}");
+    }
+}
+
+#[test]
+fn non_finite_default_range_uses_the_pob2_default() {
+    for default_range in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert_eq!(
+            resolve_pob_range("(120-160)% increased Physical Damage", default_range),
+            "140% increased Physical Damage",
+            "{default_range}"
+        );
+    }
+}
+
+#[test]
+fn huge_range_endpoints_keep_the_line_without_panicking() {
+    let huge = "9".repeat(400);
+    let line = format!("({huge}-{huge})% increased Physical Damage");
+    // Both endpoints overflow to infinity, so the roll is NaN and keeps the original text.
+    assert_eq!(resolve_pob_range(&line, DEFAULT_RANGE), line);
+    // A finite but enormous factor overflows the roll; the value text is kept.
+    let resolved = resolve_pob_range("{range:1e308}(120-160)% increased", DEFAULT_RANGE);
+    assert!(resolved.contains("(120-160)"), "{resolved}");
 }
 
 #[test]

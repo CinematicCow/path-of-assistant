@@ -9,8 +9,6 @@ use serde::{Deserialize, Serialize};
 const WEAPON_BASES_JSON: &str = include_str!("../../../assets/data/weapon_bases.json");
 /// PoB2's `main.defaultItemAffixQuality`: the roll assumed for a range line without a tag.
 pub const DEFAULT_RANGE: f64 = 0.5;
-/// The largest integer an f64 represents exactly (2^53); every weapon number is far below it.
-const MAX_EXACT_INTEGER: f64 = 9_007_199_254_740_992.0;
 
 // Only local weapon mods: "with Attacks", "to Spells" and similar global wordings never match.
 static ADDS_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -198,12 +196,16 @@ pub fn weapon_dps_from_base(
     quality: Option<f64>,
 ) -> Option<WeaponDps> {
     let base = load_weapon_bases().get(base_type.unwrap_or("").trim())?;
-    let quality = quality.unwrap_or(0.0);
-    assert!(quality.is_finite(), "quality is a finite percentage");
-    let totals = parse_modifiers(modifiers);
-    let attacks_per_second = round_half_up(
-        base.attacks_per_second * (1.0 + totals.increased_speed / 100.0),
-        2,
+    // A non-finite quality has no meaning: treat it like an absent one instead of aborting.
+    let quality = finite_or(quality.unwrap_or(0.0), 0.0);
+    let mut totals = parse_modifiers(modifiers);
+    totals.sanitize();
+    let attacks_per_second = finite_or(
+        round_half_up(
+            base.attacks_per_second * (1.0 + totals.increased_speed / 100.0),
+            2,
+        ),
+        base.attacks_per_second,
     );
     // Quality is its own multiplier on top of local increased Physical Damage, as in PoB2.
     let physical_scale = (1.0 + totals.increased_physical / 100.0) * (1.0 + quality / 100.0);
@@ -223,9 +225,12 @@ pub fn weapon_dps_from_base(
         chaos_dps,
         total_dps: round_half_even(physical_dps + elemental_dps + chaos_dps, 2),
         attacks_per_second,
-        critical_hit_chance_pct: round_half_up(
-            (base.crit_chance + totals.flat_crit) * (1.0 + totals.increased_crit / 100.0),
-            2,
+        critical_hit_chance_pct: finite_or(
+            round_half_up(
+                (base.crit_chance + totals.flat_crit) * (1.0 + totals.increased_crit / 100.0),
+                2,
+            ),
+            base.crit_chance,
         ),
         source: Source::BaseType,
         ..WeaponDps::default()
@@ -236,7 +241,8 @@ pub fn weapon_dps_from_base(
 
 /// Turns a PoB2 range line into its rolled value, like PoB2's `itemLib.applyRange`.
 pub fn resolve_pob_range(line: &str, default_range: f64) -> String {
-    assert!(default_range.is_finite(), "the default range is finite");
+    // A non-finite default would spread NaN into every roll; PoB2's default is safe.
+    let default_range = finite_or(default_range, DEFAULT_RANGE);
     if !line.contains('(') {
         return line.to_string();
     }
@@ -282,6 +288,20 @@ struct ModTotals {
     increased_speed: f64,
     flat_crit: f64,
     increased_crit: f64,
+}
+
+impl ModTotals {
+    /// Drops non-finite contributions. An absurd number in a mod is ignored, not fatal.
+    fn sanitize(&mut self) {
+        for added in &mut self.added {
+            added.min = finite_or(added.min, 0.0);
+            added.max = finite_or(added.max, 0.0);
+        }
+        self.increased_physical = finite_or(self.increased_physical, 0.0);
+        self.increased_speed = finite_or(self.increased_speed, 0.0);
+        self.flat_crit = finite_or(self.flat_crit, 0.0);
+        self.increased_crit = finite_or(self.increased_crit, 0.0);
+    }
 }
 
 fn parse_modifiers(modifiers: &[String]) -> ModTotals {
@@ -343,7 +363,8 @@ fn dps_of(
     attacks_per_second: f64,
 ) -> f64 {
     let (low, high) = ranges.get(&damage_type).copied().unwrap_or((0, 0));
-    round_half_even((low + high) as f64 / 2.0 * attacks_per_second, 2)
+    // Convert before adding: low + high overflows i64 at the saturation bound.
+    round_half_even((low as f64 + high as f64) / 2.0 * attacks_per_second, 2)
 }
 
 fn fill_ranges(
@@ -389,7 +410,15 @@ fn range_factors(text: &str, default_range: f64) -> Vec<f64> {
     };
     captures_group(&caps, 1)
         .split(',')
-        .map(|part| part.trim().parse::<f64>().unwrap_or(default_range))
+        .map(|part| {
+            // Python float() accepts 'nan' and 'inf', then the roll raises. Use the default
+            // range for them, like an unparseable tag.
+            part.trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|factor| factor.is_finite())
+                .unwrap_or(default_range)
+        })
         .collect()
 }
 
@@ -413,6 +442,14 @@ fn roll_range_value(caps: &Captures<'_>, factor: f64) -> String {
     if sign == "-" {
         value = -value;
     }
+    if !value.is_finite() {
+        // Python raises for a non-finite roll; keep the original text instead of aborting.
+        return caps
+            .get(0)
+            .expect("group 0 is always present")
+            .as_str()
+            .to_string();
+    }
     let shown = if low_text.contains('.') || high_text.contains('.') {
         // The game shows at most 2 decimals on a range line.
         format_general(round_symmetric(value * 100.0) as f64 / 100.0)
@@ -428,7 +465,13 @@ fn roll_range_value(caps: &Captures<'_>, factor: f64) -> String {
 
 /// Formats like Python's `:g` with the default precision of 6 significant digits.
 fn format_general(value: f64) -> String {
-    assert!(!value.is_nan(), "a rolled value is a number");
+    // Python prints these spellings for non-finite floats; a roll must never abort.
+    if value.is_nan() {
+        return "nan".to_string();
+    }
+    if value.is_infinite() {
+        return if value > 0.0 { "inf" } else { "-inf" }.to_string();
+    }
     if value == 0.0 {
         return "0".to_string();
     }
@@ -510,10 +553,18 @@ fn parse_group_f64(caps: &Captures<'_>, index: usize) -> f64 {
         .expect("the regex captures digits")
 }
 
+/// Replaces a non-finite number with a fallback. Item text can carry huge or NaN values.
+fn finite_or(value: f64, fallback: f64) -> f64 {
+    if value.is_finite() { value } else { fallback }
+}
+
 /// PoB2's `round()`: `floor(x * 10^dec + 0.5) / 10^dec`.
 fn round_half_up(value: f64, decimals: u32) -> f64 {
-    assert!(value.is_finite(), "weapon numbers are finite");
     assert!(decimals <= 6, "weapon rounding keeps at most 6 decimals");
+    if !value.is_finite() {
+        // Keep the invalid value; the caller substitutes a fallback with `finite_or`.
+        return value;
+    }
     let factor = 10f64.powi(decimals as i32);
     // The tiny epsilon keeps binary noise (1.2 * 1.075 = 1.2899999...) from flipping a .5 case.
     (value * factor + 0.5 + 1e-9).floor() / factor
@@ -521,28 +572,34 @@ fn round_half_up(value: f64, decimals: u32) -> f64 {
 
 /// PoB2's rounding to a whole number, half away from zero.
 fn round_half_up_integer(value: f64) -> i64 {
-    assert!(value.is_finite(), "weapon numbers are finite");
-    let rounded = (value + 0.5 + 1e-9).floor();
-    assert!(
-        rounded.abs() <= MAX_EXACT_INTEGER,
-        "weapon damage fits an exact integer"
-    );
-    rounded as i64
+    // Python's int() keeps arbitrary precision; the i64 result saturates at its bounds,
+    // and a non-finite roll (inf or NaN) has no other safe value.
+    saturate_i64((value + 0.5 + 1e-9).floor())
 }
 
 /// PoB2's `roundSymmetric()`: half away from zero.
 fn round_symmetric(value: f64) -> i64 {
-    assert!(value.is_finite(), "rolled values are finite");
     let rounded = if value >= 0.0 {
         (value + 0.5 + 1e-9).floor()
     } else {
         (value - 0.5 - 1e-9).ceil()
     };
-    assert!(
-        rounded.abs() <= MAX_EXACT_INTEGER,
-        "rolled values fit an exact integer"
-    );
-    rounded as i64
+    // Python raises ValueError/OverflowError for NaN and infinity; a shown value saturates.
+    saturate_i64(rounded)
+}
+
+/// Converts an integer-valued f64 to i64. Out-of-range values saturate; NaN becomes 0.
+fn saturate_i64(value: f64) -> i64 {
+    if value.is_nan() {
+        return 0;
+    }
+    if value >= i64::MAX as f64 {
+        return i64::MAX;
+    }
+    if value <= i64::MIN as f64 {
+        return i64::MIN;
+    }
+    value as i64
 }
 
 /// Rounds like Python's `round(value, decimals)`: half to even, on the exact binary value.
@@ -575,6 +632,17 @@ mod tests {
         assert_eq!(round_symmetric(-0.5), -1);
         assert_eq!(round_symmetric(-1.4), -1);
         assert_eq!(round_symmetric(1.4), 1);
+    }
+
+    #[test]
+    fn huge_and_non_finite_rounding_saturates() {
+        assert_eq!(round_half_up_integer(1e19), i64::MAX);
+        assert_eq!(round_half_up_integer(-1e19), i64::MIN);
+        assert_eq!(round_symmetric(1e19), i64::MAX);
+        assert_eq!(round_symmetric(-1e19), i64::MIN);
+        assert_eq!(round_symmetric(f64::NAN), 0);
+        assert_eq!(round_symmetric(f64::INFINITY), i64::MAX);
+        assert_eq!(round_symmetric(f64::NEG_INFINITY), i64::MIN);
     }
 
     #[test]
@@ -628,6 +696,15 @@ mod tests {
         // Python float("abc") raises ValueError, so the default range is used.
         assert_eq!(
             range_factors("{range:abc}(120-160)% increased", DEFAULT_RANGE),
+            [DEFAULT_RANGE]
+        );
+        // Python float() accepts these, then the roll raises; the default range is safer.
+        assert_eq!(
+            range_factors("{range:NaN}(120-160)% increased", DEFAULT_RANGE),
+            [DEFAULT_RANGE]
+        );
+        assert_eq!(
+            range_factors("{range:inf}(120-160)% increased", DEFAULT_RANGE),
             [DEFAULT_RANGE]
         );
     }
